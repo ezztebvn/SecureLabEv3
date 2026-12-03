@@ -5,7 +5,10 @@ services:
     build: .
     environment:
       DATABASE_PATH: /data/securedev.db
-      SECRET_KEY: clave-insegura-solo-laboratorio
+      # [FIX #4] La clave se toma del archivo .env (no se versiona), ya no va
+      # hardcodeada. Genera una con:
+      #   python -c "import secrets; print(secrets.token_hex(32))"
+      SECRET_KEY: ${SECRET_KEY}
     volumes:
       - app_data:/data
     ports:

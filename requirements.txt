@@ -1,3 +1,8 @@
-Flask==2.2.5
-Werkzeug==2.2.3
-prometheus-client==0.17.1
+# Dependencias actualizadas (Evaluación Parcial 3).
+# Antes: Flask 2.2.5 / Werkzeug 2.2.3 (con CVEs conocidas).
+Flask==3.0.3
+Werkzeug==3.0.6
+prometheus-client==0.20.0
+Flask-WTF==1.2.1
+Flask-Limiter==3.8.0
+gunicorn==22.0.0

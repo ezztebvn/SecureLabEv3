@@ -1,7 +1,8 @@
-"""Aplicación deliberadamente vulnerable para la evaluación OCY1102 EV3.
+"""SecureDev Tickets - versión corregida (Evaluación Parcial 3 - OCY1102).
 
-Solo debe ejecutarse en el laboratorio local. El alumnado debe revisar y corregir
-los defectos; estos comentarios no enumeran las respuestas de la evaluación.
+Esta versión mitiga las vulnerabilidades del código base. Cada corrección está
+marcada con un comentario [FIX #n] para facilitar la trazabilidad en el informe.
+Ejecutar solo en el laboratorio local.
 """
 
 import os
@@ -10,6 +11,9 @@ import time
 from pathlib import Path
 
 from flask import Flask, abort, g, redirect, render_template, request, session, url_for
+from flask_wtf.csrf import CSRFProtect
+from flask_limiter import Limiter
+from flask_limiter.util import get_remote_address
 from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
 from werkzeug.security import check_password_hash, generate_password_hash
 
@@ -29,13 +33,43 @@ LOGIN_FAILURES = Counter(
     "Intentos de acceso fallidos",
 )
 
+# Límite de peticiones (protección contra fuerza bruta). Se declara fuera del
+# factory para poder enlazarlo con @limiter.limit en las rutas.
+limiter = Limiter(key_func=get_remote_address, default_limits=[])
+csrf = CSRFProtect()
+
 
 def create_app(database_path=None):
     app = Flask(__name__)
-    app.config["SECRET_KEY"] = os.getenv("SECRET_KEY", "clave-insegura-solo-laboratorio")
+
+    # [FIX #4] Clave secreta: se exige una clave robusta por variable de entorno.
+    # Antes: valor por defecto hardcodeado "clave-insegura-solo-laboratorio",
+    # que permitía falsificar cookies de sesión firmadas.
+    secret = os.getenv("SECRET_KEY")
+    if not secret or len(secret) < 32:
+        raise RuntimeError(
+            "SECRET_KEY no definida o demasiado corta. Defínela como variable de "
+            "entorno con un valor aleatorio de al menos 32 caracteres "
+            "(ej.: python -c \"import secrets; print(secrets.token_hex(32))\")."
+        )
+    app.config["SECRET_KEY"] = secret
+
+    # [FIX #7] Endurecimiento de la cookie de sesión.
+    app.config.update(
+        SESSION_COOKIE_HTTPONLY=True,   # no accesible desde JavaScript
+        SESSION_COOKIE_SAMESITE="Lax",  # mitiga CSRF entre sitios
+        # Secure se activa en producción (HTTPS). En el lab local va por HTTP.
+        SESSION_COOKIE_SECURE=os.getenv("COOKIE_SECURE", "0") == "1",
+    )
+
     app.config["DATABASE_PATH"] = str(
         database_path or os.getenv("DATABASE_PATH", str(Path(__file__).with_name("securedev.db")))
     )
+
+    # [FIX #5] Protección CSRF para todos los formularios POST.
+    csrf.init_app(app)
+    # [FIX #6] Límite de intentos (fuerza bruta) habilitado en la app.
+    limiter.init_app(app)
 
     def db():
         if "db" not in g:
@@ -55,10 +89,20 @@ def create_app(database_path=None):
 
     @app.after_request
     def record_request(response):
+        # [FIX #9] Cabeceras de seguridad básicas en todas las respuestas.
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Content-Security-Policy"] = "default-src 'self'"
+        response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+
         if request.endpoint != "metrics":
             endpoint = request.endpoint or "unknown"
             HTTP_REQUESTS.labels(endpoint, request.method, str(response.status_code)).inc()
-            HTTP_DURATION.labels(endpoint).observe(time.perf_counter() - g.request_started_at)
+            # El temporizador puede no haberse fijado si una comprobación previa
+            # (p. ej. CSRF) cortó la petición antes; se observa solo si existe.
+            started = getattr(g, "request_started_at", None)
+            if started is not None:
+                HTTP_DURATION.labels(endpoint).observe(time.perf_counter() - started)
         return response
 
     with app.app_context():
@@ -115,6 +159,7 @@ def create_app(database_path=None):
         return render_template("index.html", tickets=tickets)
 
     @app.route("/login", methods=["GET", "POST"])
+    @limiter.limit("10 per minute", methods=["POST"])  # [FIX #6] anti fuerza bruta
     def login():
         error = None
         if request.method == "POST":
@@ -141,8 +186,12 @@ def create_app(database_path=None):
     def ticket(ticket_id):
         if not current_user():
             return redirect(url_for("login"))
+        # [FIX #3] Control de acceso a nivel de objeto (IDOR): el ticket debe
+        # pertenecer al usuario autenticado. Antes se buscaba solo por id, por lo
+        # que cualquier usuario podía leer tickets ajenos.
         item = db().execute(
-            "SELECT id, owner_id, title, body FROM tickets WHERE id = ?", (ticket_id,)
+            "SELECT id, owner_id, title, body FROM tickets WHERE id = ? AND owner_id = ?",
+            (ticket_id, current_user()),
         ).fetchone()
         if item is None:
             abort(404)
@@ -155,7 +204,10 @@ def create_app(database_path=None):
     def add_comment(ticket_id):
         if not current_user():
             return redirect(url_for("login"))
-        if db().execute("SELECT id FROM tickets WHERE id = ?", (ticket_id,)).fetchone() is None:
+        # [FIX #3] Solo se puede comentar en tickets propios.
+        if db().execute(
+            "SELECT id FROM tickets WHERE id = ? AND owner_id = ?", (ticket_id, current_user())
+        ).fetchone() is None:
             abort(404)
         body = request.form.get("body", "")
         db().execute(
@@ -170,8 +222,11 @@ def create_app(database_path=None):
         if not current_user():
             return redirect(url_for("login"))
         query = request.args.get("q", "")
-        sql = f"SELECT id, title FROM tickets WHERE title LIKE '%{query}%' ORDER BY id"
-        tickets = db().execute(sql).fetchall()
+        # [FIX #1] Inyección SQL corregida con consulta parametrizada.
+        # Antes: f"...WHERE title LIKE '%{query}%'..." concatenaba la entrada.
+        # [FIX #3] Además se acota a los tickets del propio usuario.
+        sql = "SELECT id, title FROM tickets WHERE owner_id = ? AND title LIKE ? ORDER BY id"
+        tickets = db().execute(sql, (current_user(), f"%{query}%")).fetchall()
         return render_template("search.html", tickets=tickets, query=query)
 
     @app.get("/health")
@@ -186,4 +241,6 @@ def create_app(database_path=None):
 
 
 if __name__ == "__main__":
-    create_app().run(host="0.0.0.0", port=8000)
+    # Solo para pruebas locales rápidas. En contenedor/producción se usa gunicorn
+    # (ver Dockerfile) en lugar del servidor de desarrollo de Flask.  [FIX #8]
+    create_app().run(host="127.0.0.1", port=8000)
