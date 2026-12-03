@@ -1,0 +1,10 @@
+# Prometheus recolecta las métricas que expone la app en /metrics.
+global:
+  scrape_interval: 5s
+
+scrape_configs:
+  - job_name: "securedev-app"
+    metrics_path: /metrics
+    static_configs:
+      # host.docker.internal = el equipo anfitrión (donde corre la app en :8000)
+      - targets: ["host.docker.internal:8000"]
